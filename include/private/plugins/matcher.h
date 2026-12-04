@@ -503,12 +503,12 @@ namespace lsp
                 status_t            process_audio_file();
                 status_t            preprocess_sample(af_descriptor_t *f);
                 status_t            profile_sample(af_descriptor_t *f);
-                void                process_file_loading_tasks();
-                void                process_file_processing_tasks();
-                void                process_kvt_sync_tasks();
-                void                process_gc_tasks();
+                size_t              process_file_loading_tasks();
+                size_t              process_file_processing_tasks();
+                size_t              process_kvt_sync_tasks();
+                size_t              process_gc_tasks();
                 void                process_listen_events();
-                void                process_save_ir_events();
+                size_t              process_save_ir_events();
                 void                perform_gc();
                 void                update_profiles();
                 void                build_eq_profile(profile_data_t *profile, eq_param_t param, bool envelope);
@@ -528,6 +528,7 @@ namespace lsp
                 void                output_level_meters();
                 void                output_profile_status();
                 void                smooth_profile(profile_data_t *profile, float smooth);
+                void                process_offline_tasks();
 
             public:
                 explicit matcher(const meta::plugin_t *meta);
