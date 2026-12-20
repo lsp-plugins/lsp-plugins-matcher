@@ -2743,16 +2743,30 @@ namespace lsp
             set_profile_ready(pFileReady, PROF_FILE);
         }
 
+        void matcher::process_offline_tasks()
+        {
+            size_t changes;
+            do
+            {
+                changes     = 0;
+
+                changes    += process_file_loading_tasks();
+                changes    += process_file_processing_tasks();
+                changes    += process_gc_tasks();
+                changes    += process_kvt_sync_tasks();
+                changes    += process_save_ir_events();
+            } while (changes > 0);
+        }
+
         void matcher::process(size_t samples)
         {
             init_buffers();
             init_level_meters();
-            process_file_loading_tasks();
-            process_file_processing_tasks();
+
+            process_offline_tasks();
+
             process_listen_events();
-            process_gc_tasks();
             update_profiles();
-            process_kvt_sync_tasks();
 
             for (size_t offset=0; offset < samples; )
             {
@@ -2781,7 +2795,9 @@ namespace lsp
 
             output_level_meters();
             post_process_profiles();
-            process_save_ir_events();
+
+            process_offline_tasks();
+
             output_fft_mesh_data();
             output_profile_mesh_data();
             output_file_mesh_data();
@@ -3235,65 +3251,70 @@ namespace lsp
             return STATUS_OK;
         }
 
-        void matcher::process_file_loading_tasks()
+        size_t matcher::process_file_loading_tasks()
         {
             // Do nothing with loading while configurator is active
             if (!sFileProcessor.idle())
-                return;
+                return 0;
 
             af_descriptor_t * const af     = &sFile;
             if (af->pFile == NULL)
-                return;
+                return 0;
+
+            plug::path_t * const path       = af->pFile->buffer<plug::path_t>();
+            if (path == NULL)
+                return 0;
+
+            size_t changes                  = 0;
 
             // Get path and check task state
-            if (sFileLoader.idle())
+            if ((sFileLoader.idle()) && (path->pending()))
             {
-                // Get path
-                plug::path_t *path      = af->pFile->buffer<plug::path_t>();
-                if ((path != NULL) && (path->pending()))
+                // Try to submit task
+                if (pExecutor->submit(&sFileLoader))
                 {
-                    // Try to submit task
-                    if (pExecutor->submit(&sFileLoader))
-                    {
-                        lsp_trace("Successfully submitted load task for file");
-                        af->nStatus         = STATUS_LOADING;
-                        path->accept();
-                    }
+                    lsp_trace("Successfully submitted load task for file");
+                    af->nStatus         = STATUS_LOADING;
+                    path->accept();
+                    ++changes;
                 }
             }
-            else if (sFileLoader.completed())
-            {
-                plug::path_t *path = af->pFile->buffer<plug::path_t>();
-                if ((path != NULL) && (path->accepted()))
-                {
-                    // Update file status and set re-rendering flag
-                    af->nStatus         = sFileLoader.code();
-                    if (af->nStatus != STATUS_OK)
-                    {
-                        profile_data_t * const profile = vProfileState[SPROF_FILE].get();
-                        if (profile != NULL)
-                        {
-                            profile->nFlags    &= ~PFLAGS_READY;
-                            profile->nFlags    |= PFLAGS_CHANGED | PFLAGS_SYNC;
-                        }
-                    }
-                    ++nFileProcessReq;
-                    bFileFromState          = path->flags() & plug::PF_STATE_IMPORT;
 
-                    // Now we surely can commit changes and reset task state
-                    path->commit();
-                    sFileLoader.reset();
+            if ((path->accepted()) && (sFileLoader.completed()))
+            {
+                // Update file status and set re-rendering flag
+                af->nStatus         = sFileLoader.code();
+                if (af->nStatus != STATUS_OK)
+                {
+                    profile_data_t * const profile = vProfileState[SPROF_FILE].get();
+                    if (profile != NULL)
+                    {
+                        profile->nFlags    &= ~PFLAGS_READY;
+                        profile->nFlags    |= PFLAGS_CHANGED | PFLAGS_SYNC;
+                    }
                 }
+                ++nFileProcessReq;
+                bFileFromState          = path->flags() & plug::PF_STATE_IMPORT;
+
+                // Now we surely can commit changes and reset task state
+                path->commit();
+                sFileLoader.reset();
+
+                ++changes;
             }
+
+            return changes;
         }
 
-        void matcher::process_kvt_sync_tasks()
+        size_t matcher::process_kvt_sync_tasks()
         {
-            size_t dirty = 0;
+            size_t dirty    = 0;
+            size_t changes  = 0;
 
             if (sKVTSync.completed())
             {
                 ++dirty;
+                ++changes;
                 sKVTSync.reset();
             }
 
@@ -3310,7 +3331,10 @@ namespace lsp
                 {
                     // Try to submit task
                     if (pExecutor->submit(&sKVTSync))
+                    {
                         lsp_trace("Successfully submitted KVT synchronization task");
+                        ++changes;
+                    }
                 }
             }
 
@@ -3320,13 +3344,17 @@ namespace lsp
                 lsp_trace("state changed");
                 pWrapper->state_changed();
             }
+
+            return changes;
         }
 
-        void matcher::process_file_processing_tasks()
+        size_t matcher::process_file_processing_tasks()
         {
             // Do nothing if file load is in progress
             if (!sFileLoader.idle())
-                return;
+                return 0;
+
+            size_t changes = 0;
 
             // Check the status and look for a job
             if ((nFileProcessReq != nFileProcessResp) && (sFileProcessor.idle()))
@@ -3338,9 +3366,11 @@ namespace lsp
                     // Clear render state and reconfiguration request
                     nFileProcessResp    = nFileProcessReq;
                     lsp_trace("Successfully submitted file processing task");
+                    ++changes;
                 }
             }
-            else if (sFileProcessor.completed())
+
+            if (sFileProcessor.completed())
             {
                 // Bind processed samples to the sampler
                 af_descriptor_t * const f   = &sFile;
@@ -3359,15 +3389,20 @@ namespace lsp
                 }
 
                 sFileProcessor.reset();
+                ++changes;
             }
+
+            return changes;
         }
 
-        void matcher::process_save_ir_events()
+        size_t matcher::process_save_ir_events()
         {
+            size_t changes  = 0;
+
             if (sIRSaver.idle())
             {
                 // Check that path has changed
-                plug::path_t *path = (pIRFile != NULL) ? pIRFile->buffer<plug::path_t>() : NULL;
+                plug::path_t * const path = (pIRFile != NULL) ? pIRFile->buffer<plug::path_t>() : NULL;
                 if ((path != NULL) && (path->pending()))
                 {
                     // Accept new file name
@@ -3390,6 +3425,7 @@ namespace lsp
                         {
                             lsp_trace("Successfully submitted IR save task");
                             pIRStatus->set_value(STATUS_IN_PROCESS);
+                            ++changes;
                         }
                     }
                 }
@@ -3404,13 +3440,21 @@ namespace lsp
                 pIRStatus->set_value(code);
 
                 sIRSaver.reset();
+                ++changes;
             }
+
+            return changes;
         }
 
-        void matcher::process_gc_tasks()
+        size_t matcher::process_gc_tasks()
         {
+            size_t changes  = 0;
+
             if (sGCTask.completed())
+            {
                 sGCTask.reset();
+                ++changes;
+            }
 
             if (sGCTask.idle())
             {
@@ -3422,8 +3466,13 @@ namespace lsp
                             break;
                 }
                 if (pGCList != NULL)
-                    pExecutor->submit(&sGCTask);
+                {
+                    if (pExecutor->submit(&sGCTask))
+                        ++changes;
+                }
             }
+
+            return changes;
         }
 
         void matcher::process_listen_events()
@@ -3438,7 +3487,7 @@ namespace lsp
             {
                 for (size_t j=0; j<nChannels; ++j)
                 {
-                    channel_t *c = &vChannels[j];
+                    channel_t * const c = &vChannels[j];
                     c->sPlayback.cancel(fadeout, 0);
                 }
                 return;
@@ -3448,13 +3497,13 @@ namespace lsp
             if (f->sListen.pending())
             {
                 lsp_trace("Submitted listen toggle");
-                dspu::Sample *s = vChannels[0].sPlayer.get(0);
+                dspu::Sample * const s = vChannels[0].sPlayer.get(0);
                 const size_t n_c = (s != NULL) ? s->channels() : 0;
                 if (n_c > 0)
                 {
                     for (size_t j=0; j<nChannels; ++j)
                     {
-                        channel_t *c = &vChannels[j];
+                        channel_t * const c = &vChannels[j];
                         ps.set_channel(0, j % n_c);
                         ps.set_playback(0, 0, GAIN_AMP_0_DB);
 
@@ -3526,7 +3575,7 @@ namespace lsp
 
         void matcher::perform_gc()
         {
-            dspu::Sample *gc_list = lsp::atomic_swap(&pGCList, NULL);
+            dspu::Sample * const gc_list    = lsp::atomic_swap(&pGCList, NULL);
             destroy_samples(gc_list);
         }
 
